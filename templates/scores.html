@@ -409,6 +409,10 @@
     </footer>
 
     <script>
+        function esc(s) {
+            return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        }
+
         async function loadScores() {
             try {
                 const res = await fetch('/api/admin/scores');
@@ -426,32 +430,32 @@
                 data.scores.forEach((item, index) => {
                     const tr = document.createElement('tr');
                     tr.innerHTML = `
-                        <td><span class="rank-badge rank-${item.rank}">${item.rank}</span> <span style="font-size:0.75rem; color:var(--text-muted);">#${index + 1}</span></td>
+                        <td><span class="rank-badge rank-${esc(item.rank)}">${esc(item.rank)}</span> <span style="font-size:0.75rem; color:var(--text-muted);">#${index + 1}</span></td>
                         <td>
-                            <strong>${item.name}</strong><br>
-                            <span style="font-size: 0.75rem; color: var(--text-muted);">${item.member_id}</span>
+                            <strong>${esc(item.name)}</strong><br>
+                            <span style="font-size: 0.75rem; color: var(--text-muted);">${esc(item.member_id)}</span>
                         </td>
                         <td>
-                            <div class="score-bar-bg"><div class="score-bar-fill" style="width: ${item.total_score}%;"></div></div>
-                            <strong>${item.total_score}</strong> / 100
+                            <div class="score-bar-bg"><div class="score-bar-fill" style="width: ${esc(item.total_score)}%;"></div></div>
+                            <strong>${esc(item.total_score)}</strong> / 100
                         </td>
-                        <td>${item.visit_count} 回</td>
-                        <td>${item.total_duration_fmt}</td>
+                        <td>${esc(item.visit_count)} 回</td>
+                        <td>${esc(item.total_duration_fmt)}</td>
                         <td>
                             <span style="color: ${item.overtime_count > 0 ? 'var(--danger-color)' : 'inherit'};">
-                                マシン超過: ${item.overtime_count}回
+                                マシン超過: ${esc(item.overtime_count)}回
                             </span> / 
                             <span style="color: ${item.esthe_overtime_count > 0 ? 'var(--danger-color)' : 'inherit'};">
-                                エステ超過: ${item.esthe_overtime_count}回
+                                エステ超過: ${esc(item.esthe_overtime_count)}回
                             </span> / 
                             <span style="color: ${item.esthe_noshow_count > 0 ? 'var(--danger-color)' : 'inherit'};">
-                                無断キャン: ${item.esthe_noshow_count}回
+                                無断キャン: ${esc(item.esthe_noshow_count)}回
                             </span> / 
                             <span style="color: ${item.alert_count > 0 ? 'var(--danger-color)' : 'inherit'};">
-                                共連れ: ${item.alert_count}回
+                                共連れ: ${esc(item.alert_count)}回
                             </span>
                             <br>
-                            <span style="font-size: 0.75rem; color: var(--danger-color); font-weight: bold;">(-${item.penalty_points}pt)</span>
+                            <span style="font-size: 0.75rem; color: var(--danger-color); font-weight: bold;">(-${esc(item.penalty_points)}pt)</span>
                         </td>
                     `;
                     tbody.appendChild(tr);

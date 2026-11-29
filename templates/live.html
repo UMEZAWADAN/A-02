@@ -573,6 +573,10 @@
     </footer>
 
     <script>
+        function esc(s) {
+            return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        }
+
         function reloadVideoStream() {
             const videoBox = document.querySelector('.video-box');
             if (videoBox) {
@@ -689,9 +693,9 @@
                     }
 
                     tr.innerHTML = `
-                        <td style="font-weight: 700;">${machine.name}</td>
-                        <td style="font-family: monospace;">${machine.user}</td>
-                        <td style="font-family: monospace;">${machine.duration}s</td>
+                        <td style="font-weight: 700;">${esc(machine.name)}</td>
+                        <td style="font-family: monospace;">${esc(machine.user)}</td>
+                        <td style="font-family: monospace;">${esc(machine.duration)}s</td>
                         <td>${statusBadge}</td>
                     `;
                     machineTbody.appendChild(tr);
@@ -721,9 +725,9 @@
                             }
 
                             tr.innerHTML = `
-                                <td style="color: var(--text-muted); font-family: monospace; font-size: 0.85rem;">${machine.name} (${machine.duration}s)</td>
+                                <td style="color: var(--text-muted); font-family: monospace; font-size: 0.85rem;">${esc(machine.name)} (${esc(machine.duration)}s)</td>
                                 <td><span class="badge badge-machine-using">MACHINE</span></td>
-                                <td style="font-family: monospace; font-weight: 700;">${machine.user}</td>
+                                <td style="font-family: monospace; font-weight: 700;">${esc(machine.user)}</td>
                                 <td>${statusBadge}</td>
                             `;
                             tbody.appendChild(tr);
@@ -750,9 +754,9 @@
                             : '<span class="badge badge-normal">NORMAL</span>';
 
                         tr.innerHTML = `
-                            <td style="color: var(--text-muted); font-family: monospace; font-size: 0.85rem;">${log.timestamp}</td>
+                            <td style="color: var(--text-muted); font-family: monospace; font-size: 0.85rem;">${esc(log.timestamp)}</td>
                             <td>${dirBadge}</td>
-                            <td style="font-family: monospace; font-weight: 700;">${log.member_id}</td>
+                            <td style="font-family: monospace; font-weight: 700;">${esc(log.member_id)}</td>
                             <td>${alertBadge}</td>
                         `;
                         tbody.appendChild(tr);

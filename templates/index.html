@@ -406,6 +406,10 @@
     </footer>
 
     <script>
+        function esc(s) {
+            return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        }
+
         // ページ読み込み時に直近のアダートを取得して表示する
         async function fetchRecentAlerts() {
             try {
@@ -424,10 +428,10 @@
                     data.alerts.forEach(alert => {
                         const tr = document.createElement('tr');
                         tr.innerHTML = `
-                            <td style="color: var(--text-muted);">${alert.timestamp || '-'}</td>
-                            <td><span class="badge-alert">${alert.type.toUpperCase()}</span></td>
-                            <td style="font-weight: 700;">${alert.detail || '-'}</td>
-                            <td>${alert.message || '-'}</td>
+                            <td style="color: var(--text-muted);">${esc(alert.timestamp || '-')}</td>
+                            <td><span class="badge-alert">${esc(String(alert.type).toUpperCase())}</span></td>
+                            <td style="font-weight: 700;">${esc(alert.detail || '-')}</td>
+                            <td>${esc(alert.message || '-')}</td>
                         `;
                         tbody.appendChild(tr);
                     });
