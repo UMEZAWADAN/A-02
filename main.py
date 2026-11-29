@@ -2234,31 +2234,31 @@ def camera_processing_loop():
             time.sleep(0.1)
     cap.release()
 
-# コンソールで Enter キーを押すたびに、入口 → ルーム → エステ → 入口 … とモードを切り替える（動作確認用）。
-def console_switcher_thread():
-    global active_mode
-    while True:
-        try:
-            input()
-            with mode_lock:
-                if active_mode == "entrance":
-                    active_mode = "room"
-                    print("\n 【モード切替】 ➔ 【トレーニングルームモード】")
-                elif active_mode == "room":
-                    active_mode = "esthe"
-                    print("\n 【モード切替】 ➔ 【エステ室・予約照合モード】")
-                else:
-                    active_mode = "entrance"
-                    print("\n 【モード切替】 ➔ 【入口ゲートモード】")
-            state.push_update()
-        except Exception:
-            break
-
 # =========================================================================
 # FastAPI ルーティング & API設定
 # =========================================================================
 # 画面を開いているブラウザ(WebSocket)の一覧。ここへ状態を配信する。
 connected_websockets = []
+
+# カメラのモード切り替え（ライブモニター画面のボタンから呼ばれる。管理者ログインが必要）。
+# 入口(entrance) / トレーニングルーム(room) / エステ室(esthe) の3つに切り替えられる。
+MODE_CHOICES = ("entrance", "room", "esthe")
+
+class ModeRequest(BaseModel):
+    mode: str
+
+@app.post("/api/admin/mode")
+def api_set_mode(request: Request, data: ModeRequest):
+    global active_mode
+    if "admin_user" not in request.session:
+        return JSONResponse({"status": "error", "message": "ログインが必要です。"}, status_code=401)
+    if data.mode not in MODE_CHOICES:
+        return JSONResponse({"status": "error", "message": "モードの指定が正しくありません。"}, status_code=400)
+    with mode_lock:
+        active_mode = data.mode
+    print(f"\n 【モード切替】 ➔ {data.mode}")
+    state.push_update()   # 画面（WebSocket）へ新しいモードをすぐ知らせる
+    return {"status": "success", "mode": data.mode}
 
 # 登録画面への導線（ポータルから押されたときだけセッション許可を与える）
 @app.get("/api/start-register")
@@ -3179,9 +3179,6 @@ def get_admin_login_page(request: Request):
 if __name__ == "__main__":
     camera_thread = threading.Thread(target=camera_processing_loop, daemon=True)
     camera_thread.start()
-    
-    switcher_thread = threading.Thread(target=console_switcher_thread, daemon=True)
-    switcher_thread.start()
     
     print("\n サーバーを椅子検知・座り判定モードで起動しました！")
     print(" ブラウザで http://localhost:8000/ を開いてダッシュボードを確認してください。")

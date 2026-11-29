@@ -185,6 +185,24 @@
             padding: 2px 8px;
             border-radius: 50px;
         }
+        .system-status-bar { flex-wrap: wrap; }
+        .mode-switch { display: inline-flex; gap: 6px; }
+        .mode-btn {
+            background: var(--surface-alt);
+            color: var(--text-main);
+            border: 1px solid var(--border-color);
+            padding: 4px 12px;
+            border-radius: 2px;
+            cursor: pointer;
+            font-family: monospace;
+            font-size: 0.75rem;
+            font-weight: 800;
+            letter-spacing: 0.06em;
+            transition: all 0.2s ease;
+        }
+        .mode-btn:hover { border-color: var(--text-main); }
+        .mode-btn.active { background: var(--text-main); color: #fff; border-color: var(--text-main); }
+        .mode-btn:disabled { opacity: 0.5; cursor: wait; }
 
         .grid-container {
             display: flex;
@@ -428,7 +446,12 @@
     </header>
 
     <div class="system-status-bar">
-        ACTIVE_MODE: <span id="current-mode-text">ENTRANCE_GATE</span> &nbsp;|&nbsp; <span>[ENTER TO SWITCH]</span>
+        ACTIVE_MODE: <span id="current-mode-text">ENTRANCE_GATE</span> &nbsp;|&nbsp;
+        <div class="mode-switch" id="mode-switch">
+            <button type="button" class="mode-btn" data-mode="entrance">ENTRANCE</button>
+            <button type="button" class="mode-btn" data-mode="room">ROOM</button>
+            <button type="button" class="mode-btn" data-mode="esthe">ESTHE</button>
+        </div>
     </div>
 
     <div class="grid-container">
@@ -438,7 +461,7 @@
                 <img id="video-stream" alt="Live Stream">
             </div>
             <div style="font-size: 0.75rem; color: var(--text-muted); text-align: center; font-family: monospace;">
-                // TERMINAL: PRESS [ENTER] TO TOGGLE AI PIPELINE
+                // 上のボタンで AI パイプライン（入口 / ルーム / エステ）を切り替えます
             </div>
         </div>
 
@@ -654,6 +677,10 @@
                 modeText.innerText = "TRAINING_ROOM";
                 secRoom.classList.add('active-mode');
             }
+            document.querySelectorAll('.mode-btn').forEach(b => {
+                b.classList.toggle('active', b.dataset.mode === data.active_mode);
+            });
+
             document.getElementById('in-count').innerText = data.in_count;
             document.getElementById('out-count').innerText = data.out_count;
             document.getElementById('last-qr').innerText = data.last_qr;
@@ -765,6 +792,31 @@
             }
         }
        
+        document.getElementById('mode-switch').addEventListener('click', async (e) => {
+            const btn = e.target.closest('.mode-btn');
+            if (!btn) return;
+            const buttons = document.querySelectorAll('.mode-btn');
+            buttons.forEach(b => b.disabled = true);
+            try {
+                const res = await fetch('/api/admin/mode', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ mode: btn.dataset.mode })
+                });
+                if (res.status === 401) {
+                    window.location.href = '/admin/login';
+                    return;
+                }
+                const result = await res.json();
+                if (result.status !== 'success') alert(result.message || 'モードの切り替えに失敗しました。');
+                // 画面の表示は、サーバーからの WebSocket 更新で切り替わる
+            } catch (err) {
+                alert('モードの切り替え中に通信エラーが発生しました。');
+            } finally {
+                buttons.forEach(b => b.disabled = false);
+            }
+        });
+
         connectWebSocket();
     </script>
 </body>
