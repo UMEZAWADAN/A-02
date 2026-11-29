@@ -82,7 +82,11 @@ templates = Jinja2Templates(directory="templates")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 # SECRET_KEY は .env で必ず設定すること（未設定だと固定の予備の値になり、Cookieの署名が誰でも作れてしまう）。
-SECRET_KEY = os.getenv("SECRET_KEY", "fallback-secret-key")
+SECRET_KEY = os.getenv("SECRET_KEY")
+if not SECRET_KEY:
+    # 予備の固定値は使わない。未設定のまま動かすと、Cookieの署名を誰でも偽造できてしまうため。
+    raise RuntimeError("環境変数 SECRET_KEY が未設定です。.env に十分長いランダム文字列を設定してください。"
+                       "（例: python -c \"import secrets; print(secrets.token_urlsafe(48))\"）")
 # ログイン状態をCookieに保存するための設定。管理者は session["admin_user"]、会員は session["member_id"] で区別する。
 app.add_middleware(SessionMiddleware, secret_key=SECRET_KEY)
 
@@ -2464,6 +2468,11 @@ def api_register(data: RegisterRequest):
     print(f" 受信したメール: {data.email}")
     try:
         # 全角で入力されたメールアドレスを半角に直し、前後の空白を取り除く。
+        # 氏名の検証（画面に表示される値なので、HTMLに使われる文字と制御文字は受け付けない）。
+        name = data.name.strip()
+        if not (1 <= len(name) <= 50) or re.search(r"[<>\x00-\x1f\x7f]", name):
+            return {"status": "error", "message": "お名前は1〜50文字で、< > や制御文字を含めずに入力してください。"}
+
         email = unicodedata.normalize("NFKC", data.email).strip()
         if not email.isascii() or "@" not in email:
             return {"status": "error", "message": "メールアドレスは半角英数字で入力してください。"}
@@ -2515,7 +2524,7 @@ def api_register(data: RegisterRequest):
         msg['From'] = SENDER_EMAIL
         msg['To'] = email
 
-        body = MIMEText(f"{data.name} 様\n\nジムの新規ご登録ありがとうございます。\nあなた専用の入館用QRコードを発行いたしました。")
+        body = MIMEText(f"{name} 様\n\nジムの新規ご登録ありがとうございます。\nあなた専用の入館用QRコードを発行いたしました。")
         msg.attach(body)
 
         img_attachment = MIMEImage(img_io.read(), name="gym_qr_code.png")
@@ -2529,7 +2538,7 @@ def api_register(data: RegisterRequest):
         # メール送信まで成功してから会員を保存する（途中で失敗すれば会員は作られない）。パスワードはハッシュ化したものを入れる。
         execute_db_write(
             "INSERT INTO members (member_id, name, email, password, qr_token, face_embedding) VALUES (%s, %s, %s, %s, %s, %s)",
-            (member_id, data.name, email, hashed_password, qr_token, face_embedding)
+            (member_id, name, email, hashed_password, qr_token, face_embedding)
         )
         # 会員が増えたので、顔キャッシュを破棄して、次の照合ですぐ読み直させる。
         member_cache.invalidate()
@@ -2552,7 +2561,11 @@ def get_esthe_page(request: Request):
 @app.get("/video")
 # カメラの映像をMJPEG（JPEG画像を連続で送る形式）で配信する。ブラウザの <img> に直接つなげて表示できる。
 # 0.04秒おき（約25コマ/秒）で、最新のフレームを送る。
-async def video_feed():
+async def video_feed(request: Request):
+    # ライブ映像は管理者だけが見られる。
+    if "admin_user" not in request.session:
+        return JSONResponse({"status": "error", "message": "ログインが必要です。"}, status_code=401)
+
     async def generate_async_stream():
         while True:
             with render_lock:
@@ -2579,6 +2592,17 @@ async def video_feed():
 # 画面とリアルタイムにつなぐWebSocket。つながった直後に最新の状態を1回送り、その後の更新は ws_broadcast_loop が配信する。
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    # 管理者だけが接続できる。未ログインは接続を受け付けずに閉じる（1008 = ポリシー違反）。
+    if "admin_user" not in websocket.session:
+        await websocket.close(code=1008)
+        return
+    # 他のサイトのページからの接続を防ぐ（Origin が自分のホストと一致しなければ拒否）。
+    origin = websocket.headers.get("origin")
+    if origin is not None:
+        from urllib.parse import urlparse
+        if urlparse(origin).netloc != websocket.headers.get("host"):
+            await websocket.close(code=1008)
+            return
     await websocket.accept()
     connected_websockets.append(websocket)
     try:
