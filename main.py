@@ -2269,7 +2269,8 @@ def camera_processing_loop():
                         status_str += " (Standing)"
 
                     color = (0, 255, 0) if is_sitting else (0, 165, 255)
-                    put_text(frame, status_str, (p_box[0], max(15, p_box[1] - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, hud=False)
+                    debug_str = f"{status_str} [{reason} ov={overlap:.2f}]"
+                    put_text(frame, debug_str, (p_box[0], max(15, p_box[1] - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, hud=False)
                 # アイドル状態のマシン（誰も使っていない状態が続いたもの）を解放する
                 state.release_idle_machines(current_time)
 
