@@ -598,6 +598,9 @@ class SystemStateManager:
         self.update_queue = Queue()
         self.recent_entries = [] # 直近の入室者リスト
 
+        self._carryover_usage = {}
+        self.carryover_ttl = 300.0  # 離席からこの秒数以内なら前の利用時間を重ねる（必要に応じて調整）
+
     def _restore_inside_members(self):
         """再起動で「館内にいる人」が消えないよう、直近24時間のログから復元する。"""
         try:
@@ -827,8 +830,6 @@ class SystemStateManager:
         if m_state["duration"] > MACHINE_LIMITS[m_key]["limit"]:
             notify_overtime_async(m_state.get("member_id"), m_key, start, end, m_state["duration"])
             
-    # 「このマシンをこの人が使っている」と報告されるたびに呼ばれて、利用者と経過時間を更新する。
-    # 利用者が入れ替わったら、前の人の利用を保存してから新しい人の計測を始める。Guest（誰か分からない人）は計測しない。
     def update_machine_occupancy(self, active_machine_key, user_name, current_time, started_at=None, member_id=None):
         with self._lock:
             for m_key in self.machine_states.keys():
@@ -838,9 +839,22 @@ class SystemStateManager:
                     # 利用者が変わった（または空きの状態から使い始めた）。前の利用を記録して、新しい人の計測を始める。
                     if m_state["user"] != user_name:
                         self._log_occupancy(m_key, m_state)
+
+                        # 直前の利用で同じ会員が離席していて、有効時間内なら前の経過時間を重ねる
+                        carry_sec = 0.0
+                        carry = self._carryover_usage.pop(m_key, None)
+                        if (
+                            carry is not None
+                            and member_id is not None
+                            and carry["member_id"] == member_id
+                            and (current_time - carry["released_at"]) <= self.carryover_ttl
+                        ):
+                            carry_sec = carry["duration"]
+
                         m_state["user"] = user_name
                         m_state["member_id"] = member_id
-                        m_state["start_time"] = started_at if started_at is not None else current_time
+                        base_start = started_at if started_at is not None else current_time
+                        m_state["start_time"] = base_start - carry_sec
                         m_state["duration"] = current_time - m_state["start_time"]
                     else:
                         if member_id is not None:
@@ -864,6 +878,15 @@ class SystemStateManager:
                         and (current_time - m_state["last_seen"]) > SEAT_RELEASE_GRACE:
                     print(f" 【利用終了】 {m_state['user']} / 占有 {m_state['duration']:.0f}秒")
                     self._log_occupancy(m_key, m_state)
+
+                    # 会員IDが特定できている場合だけ、再着席時に重ねられるよう経過時間を控える
+                    if m_state.get("member_id") and m_state["duration"] > 0:
+                        self._carryover_usage[m_key] = {
+                            "member_id": m_state["member_id"],
+                            "duration": float(m_state["duration"]),
+                            "released_at": current_time,
+                        }
+
                     m_state.update({"user": "-", "duration": 0.0, "status": "free",
                                     "start_time": None, "last_seen": None, "member_id": None})
 
@@ -2127,6 +2150,15 @@ def camera_processing_loop():
                 # ＝ トレーニングルームモード（椅子検知・座り判定・マシン利用時間計測） ＝
                 put_text(frame, "MODE: [ROOM (Seat & Machine Monitor)]", (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 165, 0), 2)
 
+                if "room_push_time" not in locals():
+                    room_push_time = 0.0
+                if "room_sit_confirmers" not in locals():
+                    room_sit_confirmers = {}   # {slot_id: SitConfirmer}
+                if "room_id_holders" not in locals():
+                    room_id_holders = {}       # {slot_id: IdentityHolder}
+                if "room_slots" not in locals():
+                    room_slots = []            # [{"id": int, "box": list, "last_seen": float}]
+
                 # 1. 人と椅子の検出（YOLO）
                 room_results = room_model(frame, classes=[0] + SEAT_CLASSES, imgsz=YOLO_IMGSZ, conf=ROOM_CONF, verbose=False)[0]
                 
@@ -2144,9 +2176,16 @@ def camera_processing_loop():
 
                 # 椅子の位置をメモリで保持（影やオクルージョン対策）
                 active_seats = update_seat_memory(seat_memory, seat_boxes, person_boxes, current_time)
-
+                
                 # 2. 骨格推定（姿勢・座り判定用）
                 pose_res = pose_model(frame, conf=0.3, imgsz=YOLO_IMGSZ, verbose=False)[0]
+
+                # 2.5 【追加・移動】顔検出と会員データは、人のループの外で1回だけ取る
+                faces = face_app.get(frame)
+                all_ids, all_names, all_matrix = member_cache.get()
+                inside_ids, inside_names, inside_matrix = restrict_to_inside(
+                    all_ids, all_names, all_matrix, state.inside_ids()
+                )
 
                 # 3. 各マシンの状態を初期化
                 for m_key in MACHINE_LIMITS.keys():
@@ -2154,36 +2193,57 @@ def camera_processing_loop():
                     st["live_user"] = "-"
                     st["live_member_id"] = None
 
-                # 4. 人ごとの判定と紐付け
+                matched_slot_ids = []
+                used_slots = set()
+
                 for p_box in person_boxes:
+                    pcx, pcy = (p_box[0] + p_box[2]) / 2, (p_box[1] + p_box[3]) / 2
+                    best_sid, best_dist = None, 120.0
+                    for s in room_slots:
+                        if s["id"] in used_slots or (current_time - s["last_seen"]) > 2.0:
+                            continue
+                        scx, scy = (s["box"][0] + s["box"][2]) / 2, (s["box"][1] + s["box"][3]) / 2
+                        d = float(np.hypot(pcx - scx, pcy - scy))
+                        if d < best_dist:
+                            best_dist, best_sid = d, s["id"]
+                    if best_sid is None:
+                        best_sid = max([s["id"] for s in room_slots], default=0) + 1
+                        room_slots.append({"id": best_sid, "box": p_box, "last_seen": current_time})
+                    else:
+                        for s in room_slots:
+                            if s["id"] == best_sid:
+                                s["box"], s["last_seen"] = p_box, current_time
+                                break
+                    used_slots.add(best_sid)
+                    matched_slot_ids.append(best_sid)
+
+                active_sids = {s["id"] for s in room_slots if current_time - s["last_seen"] <= 2.0}
+                room_slots[:] = [s for s in room_slots if s["id"] in active_sids]
+                for sid in list(room_sit_confirmers.keys()):
+                    if sid not in active_sids:
+                        del room_sit_confirmers[sid]
+                for sid in list(room_id_holders.keys()):
+                    if sid not in active_sids:
+                        del room_id_holders[sid]
+
+                for p_box, sid in zip(person_boxes, matched_slot_ids):
+                    # この人（sid）専用のタイマーと本人保持を取り出す（なければ作る）
+                    sit_conf = room_sit_confirmers.setdefault(sid, SitConfirmer())
+                    id_hold = room_id_holders.setdefault(sid, IdentityHolder())
+
                     cv2.rectangle(frame, (p_box[0], p_box[1]), (p_box[2], p_box[3]), (0, 255, 0), THICK)
-
-                    # 骨格データの取得
                     kxy, kconf = find_pose_for_box(pose_res, p_box)
-
-                    # 座っているかの評価
                     is_sitting, overlap, reason = evaluate_sitting(p_box, kxy, kconf, active_seats)
 
-                    # 本人の特定（顔認識または服装補助）
-                    # 注意: 人1人ごとに、フレーム全体の顔検出をやり直している。人が増えるとその分だけ重くなる。
-                    # 気になるなら、人のループの外で1回だけ検出して使い回す形に直せる。
-                    faces = face_app.get(frame)
                     recognized_name, recognized_id = "Guest", None
-                    
                     for face in faces:
-                        fcx = (face.bbox[0] + face.bbox[2]) / 2
-                        fcy = (face.bbox[1] + face.bbox[3]) / 2
+                        fcx, fcy = (face.bbox[0] + face.bbox[2]) / 2, (face.bbox[1] + face.bbox[3]) / 2
                         if p_box[0] <= fcx <= p_box[2] and p_box[1] <= fcy <= p_box[3]:
-                            member_ids, member_names, member_matrix = member_cache.get()
-                            # 入口で正規に入館した（館内にいる）会員だけを候補にする。
-                            member_ids, member_names, member_matrix = restrict_to_inside(
-                                member_ids, member_names, member_matrix, state.inside_ids())
-                            ident = identify_face_1n(face.embedding, member_ids, member_names, member_matrix)
+                            ident = identify_face_1n(face.embedding, inside_ids, inside_names, inside_matrix)
                             if ident is not None and ident[2] > ROOM_FACE_THRESHOLD:
                                 recognized_id, recognized_name, _ = ident
                                 break
 
-                    # 顔で見つからない場合は服装による補助推定
                     estimated_by_clothes = False
                     if recognized_name == "Guest" and CLOTHES_FALLBACK_ENABLED:
                         r_name, r_id = state.match_recent_entry_by_feature(kxy, kconf, frame, current_time)
@@ -2191,28 +2251,25 @@ def camera_processing_loop():
                             recognized_name, recognized_id = r_name, r_id
                             estimated_by_clothes = True
 
-                    # アイデンティティの保持クラスを通す
-                    name, member_id, holding, est_flag = identity_holder.update(recognized_name, recognized_id, is_sitting, current_time, estimated=estimated_by_clothes)
+                    name, member_id, holding, est_flag = id_hold.update(
+                        recognized_name, recognized_id, is_sitting, current_time, estimated=estimated_by_clothes
+                    )
 
-                    # 状態の表示とマシンへの割り当て
                     status_str = f"{name}"
                     if is_sitting:
-                        confirmed, since_t = sit_confirmer.update(True, current_time)
+                        confirmed, since_t = sit_conf.update(True, current_time)
                         if confirmed:
                             status_str += " (Sitting)"
-                            # 注意: 実際にはマシンの位置との照合をしておらず、座っている人を全マシンの利用者として登録している。
-                            # マシンごとに使う人を分けたいなら、椅子とマシンの対応づけが別途必要。
                             for m_key in MACHINE_LIMITS.keys():
                                 state.update_machine_occupancy(m_key, name, current_time, started_at=since_t, member_id=member_id)
                         else:
                             status_str += " (Confirming...)"
                     else:
-                        sit_confirmer.update(False, current_time)
+                        sit_conf.update(False, current_time)
                         status_str += " (Standing)"
 
                     color = (0, 255, 0) if is_sitting else (0, 165, 255)
                     put_text(frame, status_str, (p_box[0], max(15, p_box[1] - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, hud=False)
-
                 # アイドル状態のマシン（誰も使っていない状態が続いたもの）を解放する
                 state.release_idle_machines(current_time)
 
