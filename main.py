@@ -648,6 +648,18 @@ class SystemStateManager:
         with self._lock:
             return self.inside_members.pop(member_id, None) is not None
 
+    def reset_member_usage(self, member_id):
+        """退館した会員のマシン利用を確定して空きに戻し、引き継ぎも消す。"""
+        with self._lock:
+            for m_key, m_state in self.machine_states.items():
+                if m_state.get("member_id") == member_id and m_state["user"] != "-":
+                    self._log_occupancy(m_key, m_state)
+                    m_state.update({"user": "-", "duration": 0.0, "status": "free",
+                                    "start_time": None, "last_seen": None, "member_id": None})
+            for k in [k for k, c in self._carryover_usage.items() if c["member_id"] == member_id]:
+                del self._carryover_usage[k]
+        self.push_update()
+
     def add_recent_entry(self, member_id, name, color_feat, body_ratio, current_time):
         with self._lock:
             # 古くなった記録を捨ててから、新しい記録を足す。
@@ -1970,6 +1982,7 @@ def camera_processing_loop():
                                 member_id = erec["member_id"]
                                 name = erec["name"]
                                 member_label = f"{name} ({member_id})"
+                                state.reset_member_usage(member_id)   # ← 追加
                                 if state.leave_if_inside(member_id):
                                     state.register_pass("OUT", member_label, 0, note=f"顔認証による退館 (類似度 {erec['sim']:.2f})")
                                     print(f"【退館検知-成功】 {member_label} が退館しました（類似度: {erec['sim']:.2f}）")
