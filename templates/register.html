@@ -295,6 +295,20 @@
             }
         }
 
+        // サーバーに登録モードの終了を知らせる（入口などのカメラ処理を再開させる）
+        let registerFinished = false;
+        function finishRegisterMode() {
+            if (registerFinished) return;
+            registerFinished = true;
+            navigator.sendBeacon('/api/register/finish');
+        }
+
+        // 登録せずに画面を離れた場合（戻る・閉じるなど）も、カメラを止めてから知らせる
+        window.addEventListener('pagehide', () => {
+            stopCamera();
+            finishRegisterMode();
+        });
+
         function validatePassword(pw) {
             if (!/^[!-~]*$/.test(pw)) return "パスワードは半角の英数字・記号のみで入力してください(全角文字・空白は使えません)。";
             if (pw.length < 8) return "パスワードは8文字以上で入力してください。";
@@ -352,6 +366,7 @@
                     document.getElementById('loginBtn').style.display = "inline-block";
                     document.querySelector('button[onclick="takeSnapshot()"]').style.display = "none";
                     stopCamera();
+                    finishRegisterMode();
                 } else {
                     msgDiv.style.color = "#b55232";
                     msgDiv.innerText = "登録失敗: " + data.message;

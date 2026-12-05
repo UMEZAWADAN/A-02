@@ -217,6 +217,11 @@ def open_camera():
 active_mode = "entrance"
 mode_lock = threading.Lock()
 
+# 登録モードに入る前のモードと、入った時刻。登録後（または時間切れ）に元のモードへ戻すために使う。
+mode_before_register = "entrance"
+register_started_at = 0.0
+REGISTER_MODE_TIMEOUT = 180.0   # 画面から終了の通知が届かなくても、この秒数がたったら自動で戻す
+
 # マシン・椅子の管理情報
 # マシンごとの表示名と、利用時間の上限（秒）。上限を超えて座り続けると「超過」になり、違反メールが送られる。
 # 単位は秒。実際のジムで使うなら、もっと長い時間に直すこと。
@@ -539,6 +544,9 @@ def db_writer_worker():
                 conn.commit()
             finally:
                 conn.close()
+            # 通行ログは書き込みが終わってから画面を更新する（直前の1件が一覧に出ないのを防ぐ）
+            if "passing_logs" in sql:
+                state.push_update()
         except Exception as e:
             print(f" DB書き込みエラー: {e}")
         finally:
@@ -818,35 +826,53 @@ class SystemStateManager:
            )
         self.push_update()
 
-    # マシンの利用が1回終わったときに、利用ログをDBへ保存する。上限を超えていたら違反メールも送る。
+    # マシンの利用ログをDBへ保存する。離席して座り直した場合は、同じ1件を上書きして合計時間にする。
+    # 上限を超えていたら違反メールを送る（1回の利用につき1通）。
     # 呼び出す側（update_machine_occupancy など）が self._lock を持っている前提で動く。
     def _log_occupancy(self, m_key, m_state):
         # 誰も使っていない・開始時刻が無い・時間が0以下のものは記録しない。
         if m_state["user"] == "-" or m_state["start_time"] is None or m_state["duration"] <= 0:
             return
-        # 開始時刻と、開始＋経過秒の終了時刻を求める（UNIX秒 → 日時）。
-        start = datetime.fromtimestamp(m_state["start_time"])
+        # start_time は離席時間を除くためにずらしてあるので、記録の開始には最初に座った時刻を使う。
         end = datetime.fromtimestamp(m_state["start_time"] + m_state["duration"])
+        start = datetime.fromtimestamp(m_state.get("first_start") or m_state["start_time"])
+        duration = float(m_state["duration"])
         # 会員IDが分かっていればそれを、無ければ表示名を記録する。
         who = m_state.get("member_id") or m_state["user"]
         try:
-            # キュー経由の安全な書き込みに置き換え
-            execute_db_write(
-                "INSERT INTO occupancy_logs (member_id, start_time, end_time, duration, machine) VALUES (%s, %s, %s, %s, %s)",
-                (who, start.strftime("%Y-%m-%d %H:%M:%S"), end.strftime("%Y-%m-%d %H:%M:%S"),
-                float(m_state["duration"]), m_key)
-            )
+            # 後で上書きできるように行のIDが必要なので、キューを使わず直接書き込む。
+            conn = get_conn()
+            try:
+                cursor = conn.cursor()
+                if m_state.get("log_id"):
+                    cursor.execute(
+                        "UPDATE occupancy_logs SET end_time = %s, duration = %s WHERE id = %s",
+                        (end.strftime("%Y-%m-%d %H:%M:%S"), duration, m_state["log_id"]))
+                else:
+                    cursor.execute(
+                        "INSERT INTO occupancy_logs (member_id, start_time, end_time, duration, machine) VALUES (%s, %s, %s, %s, %s)",
+                        (who, start.strftime("%Y-%m-%d %H:%M:%S"), end.strftime("%Y-%m-%d %H:%M:%S"),
+                         duration, m_key))
+                    m_state["log_id"] = cursor.lastrowid
+                conn.commit()
+            finally:
+                conn.close()
         except Exception as e:
             print(f" 占有ログの保存に失敗: {e}")
         # 上限を超えていたら、会員に違反メールを送る。
-        if m_state["duration"] > MACHINE_LIMITS[m_key]["limit"]:
-            notify_overtime_async(m_state.get("member_id"), m_key, start, end, m_state["duration"])
-            
+        if duration > MACHINE_LIMITS[m_key]["limit"] and not m_state.get("mailed"):
+            m_state["mailed"] = True
+            notify_overtime_async(m_state.get("member_id"), m_key, start, end, duration)
+
     def update_machine_occupancy(self, active_machine_key, user_name, current_time, started_at=None, member_id=None):
         with self._lock:
             for m_key in self.machine_states.keys():
                 if m_key == active_machine_key and user_name != "Guest":
                     m_state = self.machine_states[m_key]
+                    # 別の人が座ったままのマシンは、あとから来た人に切り替えない（先に使い始めた人を優先）。
+                    if (m_state["user"] not in ("-", user_name) and m_state["last_seen"] is not None
+                            and current_time - m_state["last_seen"] <= SEAT_RELEASE_GRACE):
+                        continue
                     m_state["last_seen"] = current_time
                     # 利用者が変わった（または空きの状態から使い始めた）。前の利用を記録して、新しい人の計測を始める。
                     if m_state["user"] != user_name:
@@ -854,6 +880,7 @@ class SystemStateManager:
 
                         # 直前の利用で同じ会員が離席していて、有効時間内なら前の経過時間を重ねる
                         carry_sec = 0.0
+                        log_id, first_start, mailed = None, None, False
                         carry = self._carryover_usage.pop(m_key, None)
                         if (
                             carry is not None
@@ -862,11 +889,15 @@ class SystemStateManager:
                             and (current_time - carry["released_at"]) <= self.carryover_ttl
                         ):
                             carry_sec = carry["duration"]
+                            log_id, first_start, mailed = carry["log_id"], carry["first_start"], carry["mailed"]
 
                         m_state["user"] = user_name
                         m_state["member_id"] = member_id
                         base_start = started_at if started_at is not None else current_time
                         m_state["start_time"] = base_start - carry_sec
+                        m_state["log_id"] = log_id
+                        m_state["first_start"] = first_start or base_start
+                        m_state["mailed"] = mailed
                         m_state["duration"] = current_time - m_state["start_time"]
                     else:
                         if member_id is not None:
@@ -897,6 +928,9 @@ class SystemStateManager:
                             "member_id": m_state["member_id"],
                             "duration": float(m_state["duration"]),
                             "released_at": current_time,
+                            "log_id": m_state.get("log_id"),
+                            "first_start": m_state.get("first_start"),
+                            "mailed": m_state.get("mailed", False),
                         }
 
                     m_state.update({"user": "-", "duration": 0.0, "status": "free",
@@ -1254,6 +1288,10 @@ class IdentityHolder:
         self.member_id = None
         self.time = 0.0
         self.estimated = False   # True: 顔ではなく服装から推定した本人
+        self.mismatch_since = None   # 推定した本人の服と合わなくなり始めた時刻
+
+    def clear(self):
+        self.name, self.member_id, self.estimated, self.mismatch_since = None, None, False, None
 
     def has_identity(self, now):
         """直前に特定した会員を、いま保持しているか"""
@@ -1689,8 +1727,7 @@ def camera_processing_loop():
     loop_dt = 0.0
     last_slow_log = 0.0
     last_face_log = 0.0
-    # 注意: 座り判定の確定タイマー(sit_confirmer)と本人の保持(identity_holder)は、それぞれ1つだけ作っていて、人ごとには持っていない。
-    # ルームに複数人いるときは、人が入れ替わるたびに状態が混ざる。複数人を正確に扱うなら、人ごとに持たせる必要がある。
+    # ルームモードの座り判定と本人の保持は、人ごとに room_sit_confirmers / room_id_holders で持つ。
     sit_confirmer = SitConfirmer()
     seat_memory = []
     identity_holder = IdentityHolder()
@@ -1728,6 +1765,7 @@ def camera_processing_loop():
     # sit_log は今のところ参照されていない。
     sit_log = {"key": None, "time": 0.0}
     entrance_sessions = []    # 入口：QRを読んだ会員ごとの認証セッション
+    esthe_person_seen_at = 0.0   # エステ室で最後に人を検出した時刻（超過の判定に使う）
     esthe_qr_seen = {}        # エステ：QR文字列 → 最後に処理した時刻（同じQRを毎フレーム処理しないため）
     auth_banner = {"text": "", "color": (200, 200, 200), "until": 0.0}
     
@@ -1749,6 +1787,8 @@ def camera_processing_loop():
                     cap.release()
                     print(" [registerモード] ブラウザでの顔撮影のため、Python側のカメラを一時解放しました")
                 time.sleep(0.5)
+                if time.time() - register_started_at > REGISTER_MODE_TIMEOUT:
+                    restore_mode_after_register()
                 continue
 
             # registerモードから他のモードに戻ったとき、カメラが閉じられていれば再オープンする
@@ -1783,6 +1823,7 @@ def camera_processing_loop():
             # （エステモードに戻った直後に、古い時刻のせいで「無人が続いた」と誤判定して予約を完了にしないため）
             if mode != "esthe":
                 esthe_last_person_time = current_time
+                esthe_person_seen_at = 0.0
 
             if mode == "entrance":
                 # 入口: まずQRコードを探す。見つかったら緑の枠で囲む。
@@ -1826,7 +1867,8 @@ def camera_processing_loop():
                 for tid in [t for t, r in exit_id_history.items() if current_time - r["time"] > FACE_TIMEOUT * 4]:
                     del exit_id_history[tid]
                 # 退館のときの顔識別のために、全会員の顔特徴量を取り出す（キャッシュ済みなのでDBは毎回は引かない）。
-                member_ids, member_names, member_matrix = member_cache.get()
+                # 照合の候補は館内にいる会員だけ（QRなしで入った人は、退館時に Unknown になる）。
+                member_ids, member_names, member_matrix = restrict_to_inside(*member_cache.get(), state.inside_ids())
 
                 # 追跡の結果を、(追跡ID, 枠) のリストにまとめる。
                 tracked = []
@@ -2103,6 +2145,10 @@ def camera_processing_loop():
                             WHERE r.status = 'in_progress' AND r.end_time < NOW()
                         """).fetchall()
                         
+                        # 室内に人が映っていないときは超過にしない（監視していない間に退出した人を超過扱いしないため）。
+                        if current_time - esthe_person_seen_at > 2.0:
+                            overdue_res = []
+
                         for r in overdue_res:
                             _exec(conn, "UPDATE esthe_reservations SET status = 'overtime' WHERE id = %s", (r["id"],))
                             conn.commit()
@@ -2131,6 +2177,7 @@ def camera_processing_loop():
                 esthe_yolo_res = yolo_model(frame, classes=[0], imgsz=YOLO_IMGSZ, verbose=False)[0]
                 if len(esthe_yolo_res.boxes) > 0:
                     esthe_last_person_time = current_time  # 人が映っていればタイマーをリセット
+                    esthe_person_seen_at = current_time
                     for box in esthe_yolo_res.boxes.xyxy.cpu().numpy():
                         cv2.rectangle(frame, (int(box[0]), int(box[1])), (int(box[2]), int(box[3])), (255, 0, 255), 2)
                 else:
@@ -2257,8 +2304,23 @@ def camera_processing_loop():
                                 recognized_id, recognized_name, _ = ident
                                 break
 
+                    # 服装で推定した本人は、服が合わない状態が続いたら解除する。顔で確認できたフレームは数え直し。
+                    if recognized_name == "Guest" and id_hold.estimated and id_hold.member_id is not None:
+                        dist = state.clothes_distance_to_member(id_hold.member_id, kxy, kconf, frame, current_time)
+                        if dist is not None and dist >= CLOTHES_MAX_DIST:
+                            if id_hold.mismatch_since is None:
+                                id_hold.mismatch_since = current_time
+                            elif current_time - id_hold.mismatch_since >= CLOTHES_RECHECK_SECONDS:
+                                id_hold.clear()
+                        elif dist is not None:
+                            id_hold.mismatch_since = None
+                    else:
+                        id_hold.mismatch_since = None
+
                     estimated_by_clothes = False
-                    if recognized_name == "Guest" and CLOTHES_FALLBACK_ENABLED:
+                    # 顔で特定した人を保持している間は、服装の推定で上書きしない。
+                    face_held = id_hold.has_identity(current_time) and not id_hold.estimated
+                    if recognized_name == "Guest" and CLOTHES_FALLBACK_ENABLED and not face_held:
                         r_name, r_id = state.match_recent_entry_by_feature(kxy, kconf, frame, current_time)
                         if r_name is not None:
                             recognized_name, recognized_id = r_name, r_id
@@ -2330,6 +2392,23 @@ def api_set_mode(request: Request, data: ModeRequest):
     state.push_update()   # 画面（WebSocket）へ新しいモードをすぐ知らせる
     return {"status": "success", "mode": data.mode}
 
+def restore_mode_after_register():
+    """登録モード中なら、入る前のモードに戻す。ほかのモードに切り替わっていれば何もしない。"""
+    global active_mode
+    with mode_lock:
+        if active_mode != "register":
+            return
+        active_mode = mode_before_register
+        restored = active_mode
+    print(f"\n 【モード復帰】 register ➔ {restored}")
+    state.push_update()
+
+# 登録の完了・中断を register.html から知らせるAPI。登録モードを終わらせるだけなので、ログインは不要。
+@app.post("/api/register/finish")
+def api_register_finish():
+    restore_mode_after_register()
+    return {"status": "success"}
+
 # 登録画面への導線（ポータルから押されたときだけセッション許可を与える）
 @app.get("/api/start-register")
 def api_start_register(request: Request):
@@ -2352,8 +2431,12 @@ def get_register_page(request: Request):
 
     # レジスター画面を開いたときは、確実にカメラモードを "register" にして解放を促す
     with mode_lock:
-        global active_mode
+        global active_mode, mode_before_register, register_started_at
+        # すでに登録モードのときは、戻り先を "register" で上書きしない
+        if active_mode != "register":
+            mode_before_register = active_mode
         active_mode = "register"
+        register_started_at = time.time()
 
     # 万が一キャプチャが開きっぱなしなら、ここで強制的に解放をかける
     # （カメラ処理ループ側の `active_mode == "register"` の判定とも連動します）
@@ -2552,6 +2635,14 @@ def api_register(data: RegisterRequest):
         if pw_error:
             return {"status": "error", "message": pw_error}
 
+        # 同じメールアドレスの会員がいれば登録しない。
+        conn = get_conn()
+        try:
+            if _exec(conn, "SELECT 1 FROM members WHERE email = %s", (email,)).fetchone():
+                return {"status": "error", "message": "このメールアドレスは既に登録されています。"}
+        finally:
+            conn.close()
+
         # パスワードをハッシュ化する（平文のままDBに入れない）。
         hashed_password = get_password_hash(data.password)
 
@@ -2600,16 +2691,22 @@ def api_register(data: RegisterRequest):
         img_attachment = MIMEImage(img_io.read(), name="gym_qr_code.png")
         msg.attach(img_attachment)
 
-        with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
-            server.starttls()
-            server.login(SENDER_EMAIL, SENDER_PASSWORD)
-            server.sendmail(SENDER_EMAIL, email, msg.as_string())
-
-        # メール送信まで成功してから会員を保存する（途中で失敗すれば会員は作られない）。パスワードはハッシュ化したものを入れる。
-        execute_db_write(
-            "INSERT INTO members (member_id, name, email, password, qr_token, face_embedding) VALUES (%s, %s, %s, %s, %s, %s)",
-            (member_id, name, email, hashed_password, qr_token, face_embedding)
-        )
+        # 先にDBへ入れ、メール送信まで成功してから確定する。どちらかが失敗すれば会員は作られない。
+        conn = get_conn()
+        try:
+            _exec(conn,
+                  "INSERT INTO members (member_id, name, email, password, qr_token, face_embedding) VALUES (%s, %s, %s, %s, %s, %s)",
+                  (member_id, name, email, hashed_password, qr_token, face_embedding))
+            with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
+                server.starttls()
+                server.login(SENDER_EMAIL, SENDER_PASSWORD)
+                server.sendmail(SENDER_EMAIL, email, msg.as_string())
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
         # 会員が増えたので、顔キャッシュを破棄して、次の照合ですぐ読み直させる。
         member_cache.invalidate()
 
@@ -2618,7 +2715,7 @@ def api_register(data: RegisterRequest):
     except Exception as e:
         print(f"登録エラー: {e}")
         traceback.print_exc()
-        return {"status": "error", "message": str(e)}
+        return {"status": "error", "message": "登録に失敗しました。時間をおいてもう一度お試しください。"}
 
 # エステ予約の画面。会員ログインが必要。
 @app.get("/esthe", response_class=HTMLResponse)
@@ -2757,9 +2854,10 @@ def calculate_member_score(conn, member_id):
     esthe_noshow_count = cursor.fetchone()[0] or 0
 
     # エステ時間超過回数
+    # 予約の status は退出すると completed に変わるので、消えずに残る ESTHE_OVER のログを数える
     cursor.execute(
-        "SELECT COUNT(*) FROM esthe_reservations WHERE member_id = %s AND status = 'overtime'",
-        (member_id,)
+        "SELECT COUNT(*) FROM passing_logs WHERE direction = 'ESTHE_OVER' AND member_id LIKE %s",
+        (pattern,)
     )
     esthe_overtime_count = cursor.fetchone()[0] or 0
 
@@ -2984,7 +3082,8 @@ def api_delete_member(member_id: str, request: Request):
         member_cache.invalidate()
         return {"status": "success", "message": f"会員 {member_id} を削除しました。"}
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        print(f"会員削除エラー: {e}")
+        return {"status": "error", "message": "会員の削除に失敗しました。"}
 
 @app.get("/api/admin/members/{member_id}/detail")
 def api_get_member_detail(member_id: str, request: Request):
@@ -3049,15 +3148,17 @@ def api_get_recent_alerts(request: Request):
     
     conn = get_conn(dict_cursor=True)
     cursor = conn.cursor()
-    # 警告フラグが立った passing_logs や、違反などのログを新しい順に取得
-    cursor.execute("""
+    # 警告フラグが立った passing_logs と、上限時間を超えたマシン利用だけを新しい順に取得
+    over_where = " OR ".join(["(machine = %s AND duration > %s)"] * len(MACHINE_LIMITS)) or "1 = 0"
+    over_params = [v for key, info in MACHINE_LIMITS.items() for v in (key, info["limit"])]
+    cursor.execute(f"""
         SELECT timestamp, 'passing' AS type, member_id AS detail, note AS message 
         FROM passing_logs WHERE is_alert = 1 
         UNION ALL
         SELECT start_time AS timestamp, 'machine' AS type, member_id AS detail, machine AS message 
-        FROM occupancy_logs 
+        FROM occupancy_logs WHERE {over_where}
         ORDER BY timestamp DESC LIMIT 5
-    """)
+    """, over_params)
     alerts = [dict(row) for row in cursor.fetchall()]
     conn.close()
     return {"status": "success", "alerts": alerts}
@@ -3188,10 +3289,21 @@ def api_get_log_detail(kind: str, ref: str, request: Request):
             conn.close()
             return not_found
         member_id = _member_id_from_label(r["member_id"])
-        title = f"{'入館' if r['direction'] == 'IN' else '退館'}ログ G-{r['id']}"
+        # 種別ごとの表示名。エステ関連は番号の頭を E にする（一覧の表示と揃える）。
+        direction_names = {
+            "IN": ("入館", "入館 (IN)"),
+            "OUT": ("退館", "退館 (OUT)"),
+            "ESTHE_IN": ("エステ入室", "エステ入室"),
+            "ESTHE_OUT": ("エステ退室", "エステ退室"),
+            "ESTHE_OVER": ("エステ時間超過", "エステ時間超過"),
+            "ESTHE_NOSHOW": ("エステ無断キャンセル", "エステ無断キャンセル"),
+        }
+        short_name, type_name = direction_names.get(r["direction"], (r["direction"], r["direction"]))
+        prefix = "G" if r["direction"] in ("IN", "OUT") else "E"
+        title = f"{short_name}ログ {prefix}-{r['id']}"
         fields = [
             {"label": "日時", "value": r["timestamp"]},
-            {"label": "種別", "value": "入館 (IN)" if r["direction"] == "IN" else "退館 (OUT)"},
+            {"label": "種別", "value": type_name},
             {"label": "記録された会員", "value": r["member_id"]},
             {"label": "結果", "value": "警告" if r["is_alert"] == 1 else "正常",
              "tone": "danger" if r["is_alert"] == 1 else "ok"},
