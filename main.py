@@ -34,6 +34,18 @@ from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 load_dotenv()
 
+# 顔認識(insightface / onnxruntime)で使う実行環境を自動で選ぶ。
+# GPU用の onnxruntime-gpu が入っていてCUDAが使えるときはGPU、そうでなければCPUで動く。
+# 同じコードをGPUのPCでもCPUのPCでも、書き換えずに使えるようにするための関数。
+def get_onnx_providers():
+    try:
+        import onnxruntime as ort
+        if "CUDAExecutionProvider" in ort.get_available_providers():
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    except Exception:
+        pass
+    return ["CPUExecutionProvider"]
+
 # パスワードハッシュ化の設定
 from passlib.context import CryptContext
 # パスワードは平文のまま保存せず、bcrypt でハッシュ化して保存する。
@@ -1700,7 +1712,9 @@ def camera_processing_loop():
     room_model = YOLO(ROOM_MODEL_PATH)
     pose_model = YOLO(POSE_MODEL_PATH)
     print(" 顔認識モデルを読み込み中...")
-    face_app = FaceAnalysis(allowed_modules=['detection', 'recognition'], providers=['CPUExecutionProvider'])
+    onnx_providers = get_onnx_providers()
+    print(f" 顔認識の実行環境: {onnx_providers}")
+    face_app = FaceAnalysis(allowed_modules=['detection', 'recognition'], providers=onnx_providers)
     face_app.prepare(ctx_id=0, det_size=FACE_DET_SIZE)
 
     # カメラが開けるまで、3秒おきにやり直す。
@@ -2654,7 +2668,7 @@ def api_register(data: RegisterRequest):
 
         # 顔の特徴量を取り出す。リクエストのたびにモデルを読み込むので、登録には少し時間がかかる。
         from insightface.app import FaceAnalysis
-        face_app = FaceAnalysis(allowed_modules=['detection', 'recognition'], providers=['CPUExecutionProvider'])
+        face_app = FaceAnalysis(allowed_modules=['detection', 'recognition'], providers=get_onnx_providers())
         face_app.prepare(ctx_id=0, det_size=(640, 640))
         faces = face_app.get(frame)
 
